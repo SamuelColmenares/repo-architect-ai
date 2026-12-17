@@ -9,6 +9,8 @@ import type {
   ChatDetailResponse,
   ChatMessageRequest,
   ChatSession,
+  GenerateRepositoryRequest,
+  GenerateRepositoryResponse,
   HealthResponse,
   KnowledgeDocumentsResponse,
   KnowledgeUploadResponse,
@@ -46,7 +48,12 @@ async function parseResponse<T>(response: Response): Promise<T> {
   } catch {
     detail = response.statusText || detail;
   }
-  const message = typeof detail === "string" ? detail : detail.message;
+  const message =
+    typeof detail === "string"
+      ? detail
+      : "message" in detail
+        ? detail.message
+        : `Error HTTP ${response.status}`;
   throw new ApiError(message, response.status, detail);
 }
 
@@ -143,7 +150,27 @@ export function updateProposalOptionals(
   );
 }
 
-function parseSseBlock(block: string): StreamEvent | null {
+/**
+ * Materializes the approved proposal and optionally publishes it to GitHub.
+ */
+export function generateRepository(
+  sessionId: string,
+  request: GenerateRepositoryRequest,
+): Promise<GenerateRepositoryResponse> {
+  return requestJson<GenerateRepositoryResponse>(
+    `/api/chats/${encodeURIComponent(sessionId)}/generate`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request),
+    },
+  );
+}
+
+/**
+ * Parses one normalized Server-Sent Events block into its JSON payload.
+ */
+export function parseSseBlock(block: string): StreamEvent | null {
   const data = block
     .split(/\r?\n/)
     .filter((line) => line.startsWith("data:"))
@@ -187,24 +214,30 @@ export async function streamChatMessage(
   let buffer = "";
   while (true) {
     const { done, value } = await reader.read();
+    buffer = `${buffer}${decoder.decode(value ?? new Uint8Array(), {
+      stream: !done,
+    })}`.replace(/\r\n?/g, "\n");
     if (done) {
+      const remainingBlocks = buffer
+        .split("\n\n")
+        .map((block) => block.trim())
+        .filter(Boolean);
+      buffer = "";
+      for (const block of remainingBlocks) {
+        const event = parseSseBlock(block);
+        if (event) {
+          onEvent(event);
+        }
+      }
       break;
     }
-    buffer += decoder.decode(value, { stream: true });
-    const blocks = buffer.split(/\r?\n\r?\n/);
+    const blocks = buffer.split("\n\n");
     buffer = blocks.pop() ?? "";
     for (const block of blocks) {
       const event = parseSseBlock(block);
       if (event) {
         onEvent(event);
       }
-    }
-  }
-  buffer += decoder.decode();
-  if (buffer.trim()) {
-    const event = parseSseBlock(buffer);
-    if (event) {
-      onEvent(event);
     }
   }
 }

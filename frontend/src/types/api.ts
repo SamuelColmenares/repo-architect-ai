@@ -62,7 +62,7 @@ export interface DuplicateDocumentDetail {
 
 /** Backend error payload accepted by the API client. */
 export interface ApiErrorPayload {
-  detail: string | DuplicateDocumentDetail;
+  detail: string | DuplicateDocumentDetail | GenerateRepositoryFailure;
 }
 
 /** One named prompt file returned by GET /api/rules. */
@@ -88,7 +88,7 @@ export interface GeneratedRepository {
   excluded_optionals_json: string;
   local_path: string;
   github_url: string | null;
-  status: string;
+  status: "published" | "local_only" | "github_error" | string;
   created_at: string;
 }
 
@@ -180,6 +180,31 @@ export interface ProposalOptionalsResponse {
   proposal: ArchitectureProposal;
 }
 
+/** Request body accepted by POST /api/chats/{session_id}/generate. */
+export interface GenerateRepositoryRequest {
+  repo_name?: string;
+  excluded_optionals: OptionalCapability[];
+  publish_to_github: boolean;
+  private_repo: boolean;
+}
+
+/** Successful or partially successful repository generation response. */
+export interface GenerateRepositoryResponse {
+  repo_name: string;
+  local_path: string;
+  github_url: string | null;
+  status: "published" | "local_only" | "github_error";
+  files_created: string[];
+  catalog_info_yaml: string;
+}
+
+/** Structured detail returned when GitHub publication fails after local generation. */
+export interface GenerateRepositoryFailure extends GenerateRepositoryResponse {
+  message: string;
+  error_code?: string;
+  logs?: string[];
+}
+
 /** One knowledge fragment emitted by the retriever. */
 export interface RetrievalChunk {
   chunk_id: string;
@@ -203,13 +228,79 @@ export interface RetrievalResult {
   selected_chunks?: RetrievalChunk[];
 }
 
+/** Enriched structured payload emitted by one completed agent step. */
+export interface VerboseAgentPayload {
+  iteration?: number;
+  proceso?: string | Record<string, unknown>;
+  analisis?: string | Record<string, unknown>;
+  respuesta_modelo?: Record<string, unknown>;
+  duration_ms?: number;
+  origen?: "rag" | "llm_fallback";
+  embedding_info?: {
+    dimension: number;
+    muestra: number[];
+  };
+  chunks_recuperados?: Array<{
+    source_file: string;
+    page: number;
+    similarity: number;
+    chunk_id: string;
+    text: string;
+  }>;
+}
+
+/** Browser-memory agent step and iteration within one user interaction. */
+export interface VerboseAgentRun {
+  key: string;
+  step: AgentStep;
+  iteration: number;
+  status: "running" | "completed";
+  proceso?: string | Record<string, unknown>;
+  analisis?: string | Record<string, unknown>;
+  respuesta_modelo: Record<string, unknown>;
+  duration_ms?: number;
+}
+
+/** Browser-memory RAG result isolated to one user interaction. */
+export interface VerboseRagResult {
+  consulta_rag_en: string;
+  origen: "rag" | "llm_fallback";
+  embedding_info: {
+    dimension: number;
+    muestra: number[];
+  };
+  chunks_recuperados: Array<{
+    source_file: string;
+    page: number;
+    similarity: number;
+    chunk_id: string;
+    text: string;
+  }>;
+  resumen_evidencia: string;
+}
+
+/** Complete verbose history for one user interaction, retained only in React. */
+export interface VerboseInteractionRun {
+  runId: string;
+  runNumber: number;
+  timestamp: string;
+  userMessage: string;
+  status: "running" | "completed" | "error";
+  agents: VerboseAgentRun[];
+  ragResult?: VerboseRagResult;
+  errorMessage?: string;
+}
+
+/** Browser-memory verbose histories keyed by backend chat session identifier. */
+export type VerboseRunsBySession = Record<string, VerboseInteractionRun[]>;
+
 /** Live event produced for an orchestrated agent transition. */
 export interface AgentStreamEvent {
   event: "agent_event";
   step: AgentStep;
   status: "started" | "completed" | "retrieval_completed";
   iteration: number;
-  payload: Record<string, unknown>;
+  payload: VerboseAgentPayload;
 }
 
 /** Final event produced when the orchestration and persistence complete. */
@@ -218,6 +309,7 @@ export interface DoneStreamEvent {
   source_type: string;
   proposal: ArchitectureProposal;
   memory_summary: string;
+  message?: string;
 }
 
 /** Error event produced when orchestration fails. */

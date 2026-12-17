@@ -1,5 +1,6 @@
 """Gestiona la persistencia SQLite de documentos, sesiones, mensajes y trazas."""
 
+import json
 import sqlite3
 from typing import Any
 from uuid import uuid4
@@ -620,6 +621,68 @@ def list_generated_repositories() -> list[sqlite3.Row]:
                 "SELECT * FROM generated_repositories ORDER BY id DESC"
             )
         )
+
+
+def create_generated_repository(
+    session_id: str | None,
+    repo_name: str,
+    topology: str,
+    technologies: list[str],
+    excluded_optionals: list[str],
+    local_path: str,
+    github_url: str | None,
+    status: str,
+) -> sqlite3.Row:
+    """Registra y devuelve un repositorio generado.
+
+    Args:
+        session_id: Identificador opcional de la sesión de origen.
+        repo_name: Nombre normalizado del repositorio.
+        topology: Topología elegida para la propuesta.
+        technologies: Tecnologías incluidas en el scaffolding.
+        excluded_optionals: Capacidades opcionales descartadas.
+        local_path: Ruta absoluta del repositorio en disco.
+        github_url: URL pública del repositorio, si fue publicado.
+        status: Estado final de generación o publicación.
+
+    Returns:
+        La fila insertada del repositorio generado.
+
+    Raises:
+        sqlite3.Error: Si la inserción falla.
+        RuntimeError: Si SQLite no informa el identificador creado.
+    """
+
+    with _connect() as connection:
+        cursor = connection.execute(
+            """
+            INSERT INTO generated_repositories (
+                session_id,
+                repo_name,
+                topology,
+                technologies_json,
+                excluded_optionals_json,
+                local_path,
+                github_url,
+                status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                session_id,
+                repo_name,
+                topology,
+                json.dumps(technologies, ensure_ascii=False),
+                json.dumps(excluded_optionals, ensure_ascii=False),
+                local_path,
+                github_url,
+                status,
+            ),
+        )
+        identifier = _inserted_id(cursor.lastrowid)
+    row = _get_row("generated_repositories", identifier)
+    if row is None:
+        raise RuntimeError("No fue posible recuperar el repositorio generado.")
+    return row
 
 
 def update_agent_trace(trace_id: int, **fields: Any) -> sqlite3.Row:

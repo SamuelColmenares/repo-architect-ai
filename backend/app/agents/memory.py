@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from backend.app.db import (
@@ -103,16 +104,31 @@ class ConversationMemory:
             sqlite3.Error: Si SQLite no puede actualizar la sesión.
         """
 
-        previous = self.get_summary(session_id)
         turns = self.get_recent_turns(session_id)
-        if turns and turns[-1]["role"] == "assistant":
-            turns[-1]["content"] = assistant_response
-        elif assistant_response.strip():
-            turns.append({"role": "assistant", "content": assistant_response})
+        clean_turns: list[tuple[str, str]] = []
+        for turn in turns:
+            role = str(turn["role"]).strip()
+            content = str(turn["content"]).strip()
+            if role == "assistant" and content.startswith("{"):
+                try:
+                    payload = json.loads(content)
+                    if isinstance(payload, dict):
+                        content = str(payload.get("respuesta_usuario") or "").strip()
+                except json.JSONDecodeError:
+                    content = ""
+            if content:
+                if role == "assistant" and turn is turns[-1]:
+                    content = assistant_response.strip()
+                if clean_turns and clean_turns[-1] == (role, content):
+                    continue
+                clean_turns.append((role, content))
+        if assistant_response.strip() and (
+            not clean_turns or clean_turns[-1][0] != "assistant"
+        ):
+            clean_turns.append(("assistant", assistant_response.strip()))
         transcript = "\n".join(
-            f"{turn['role']}: {turn['content']}" for turn in turns
+            f"{role}: {content}" for role, content in clean_turns
         )
-        combined = f"{previous}\n{transcript}".strip()
-        summary = combined[-self._summary_limit :]
+        summary = transcript[-self._summary_limit :]
         update_chat_session(session_id, memory_summary=summary)
         return summary

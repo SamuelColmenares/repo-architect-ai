@@ -30,13 +30,13 @@ function formatDate(value: string): string {
 }
 
 function repositoryStatusColor(status: string): "success" | "warning" | "danger" | "default" {
-  if (status === "completed" || status === "generated" || status === "published") {
+  if (status === "published" || status === "completed" || status === "generated") {
     return "success";
   }
-  if (status === "pending" || status === "processing") {
+  if (status === "local_only" || status === "pending" || status === "processing") {
     return "warning";
   }
-  if (status === "error" || status === "failed") {
+  if (status === "github_error" || status === "error" || status === "failed") {
     return "danger";
   }
   return "default";
@@ -193,7 +193,9 @@ export function RepositoriesPage(): React.ReactNode {
                               size="sm"
                               variant="soft"
                             >
-                              {repository.status}
+                              {repository.status === "github_error"
+                                ? "github_error"
+                                : repository.status}
                             </Chip>
                           </Table.Cell>
                           <Table.Cell>{formatDate(repository.created_at)}</Table.Cell>

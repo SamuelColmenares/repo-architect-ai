@@ -14,6 +14,7 @@ APPROVED_TECHNOLOGIES: tuple[str, ...] = (
     "React/Vite/HeroUI v3/Tailwind v4",
     "Angular con SSR",
 )
+APPROVED_LIFECYCLES: tuple[str, ...] = ("developing", "test", "production")
 UNAPPROVED_TECH_MESSAGE = "tecnologias no aprobadas reglas de la compañia"
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -33,6 +34,8 @@ class Settings:
         max_evaluator_iterations: Máximo de ciclos de evaluación permitidos.
         github_token: Token opcional para integración con GitHub.
         github_username: Usuario opcional de GitHub.
+        git_author_name: Nombre usado solo en commits de repositorios generados.
+        git_author_email: Correo usado solo en commits de repositorios generados.
         hf_hub_disable_symlinks_warning: Bandera para avisos de enlaces simbólicos.
         project_root: Ruta absoluta de la raíz del proyecto.
         data_dir: Ruta absoluta del directorio principal de datos.
@@ -50,6 +53,8 @@ class Settings:
     max_evaluator_iterations: int
     github_token: str
     github_username: str
+    git_author_name: str
+    git_author_email: str
     hf_hub_disable_symlinks_warning: int
     project_root: Path
     data_dir: Path
@@ -123,6 +128,11 @@ def get_settings() -> Settings:
         max_evaluator_iterations=_parse_int("MAX_EVALUATOR_ITERATIONS", "3"),
         github_token=os.getenv("GITHUB_TOKEN", ""),
         github_username=os.getenv("GITHUB_USERNAME", ""),
+        git_author_name=os.getenv("GIT_AUTHOR_NAME", "scafolding-ia-user"),
+        git_author_email=os.getenv(
+            "GIT_AUTHOR_EMAIL",
+            "scafolding-ia-user@users.noreply.github.com",
+        ),
         hf_hub_disable_symlinks_warning=_parse_int(
             "HF_HUB_DISABLE_SYMLINKS_WARNING", "1"
         ),

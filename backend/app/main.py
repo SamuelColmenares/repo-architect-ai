@@ -21,14 +21,19 @@ from backend.app.agents.orchestrator import (
 from backend.app.config import get_settings
 from backend.app.db import (
     create_chat_session,
+    create_generated_repository,
     get_chat_session,
     get_knowledge_stats,
     init_db,
-    list_agent_traces,
     list_chat_messages,
     list_chat_sessions,
     list_generated_repositories,
 )
+from backend.app.generator.github_client import (
+    GitHubPublishError,
+    publish_repository,
+)
+from backend.app.generator.scaffold import ScaffoldError, generate_scaffold
 from backend.app.rag.ingest import (
     DuplicateDocumentError,
     UnsupportedDocumentError,
@@ -89,6 +94,28 @@ class ProposalOptionalsRequest(BaseModel):
     excluded_optionals: list[str] = Field(default_factory=list)
 
 
+class GenerateRepositoryRequest(BaseModel):
+    """Representa la confirmación final de generación de un repositorio.
+
+    Args:
+        repo_name: Nombre opcional ajustado por el usuario.
+        excluded_optionals: Capacidades que no deben materializarse.
+        publish_to_github: Si debe publicarse el repositorio remoto.
+        private_repo: Si el repositorio remoto debe ser privado.
+
+    Returns:
+        Un modelo validado para ejecutar la generación.
+
+    Raises:
+        pydantic.ValidationError: Si los campos no tienen tipos válidos.
+    """
+
+    repo_name: str | None = None
+    excluded_optionals: list[str] = Field(default_factory=list)
+    publish_to_github: bool = True
+    private_repo: bool = True
+
+
 @asynccontextmanager
 async def lifespan(_application: FastAPI) -> AsyncGenerator[None, None]:
     """Inicializa recursos persistentes durante el ciclo de vida de FastAPI.
@@ -137,20 +164,6 @@ def _ollama_available() -> bool:
         return response.ok
     except requests.RequestException:
         return False
-
-
-def _parse_trace_payloads(rows: list[Any]) -> list[dict[str, Any]]:
-    """Convierte filas SQLite de trazas en diccionarios con JSON decodificado."""
-
-    traces: list[dict[str, Any]] = []
-    for row in rows:
-        trace = dict(row)
-        try:
-            trace["payload"] = json.loads(str(trace["payload_json"]))
-        except json.JSONDecodeError:
-            trace["payload"] = {"raw": trace["payload_json"]}
-        traces.append(trace)
-    return traces
 
 
 def _sse_events(
@@ -415,7 +428,6 @@ def chat_detail(session_id: str) -> dict[str, Any]:
     try:
         session = dict(get_chat_session(session_id))
         messages = [dict(message) for message in list_chat_messages(session_id)]
-        traces = _parse_trace_payloads(list_agent_traces(session_id))
         proposal = (
             json.loads(str(session["last_proposal_json"]))
             if session["last_proposal_json"]
@@ -432,7 +444,7 @@ def chat_detail(session_id: str) -> dict[str, Any]:
         "messages": messages,
         "memory_summary": session["memory_summary"],
         "last_proposal_json": proposal,
-        "agent_traces": traces,
+        "agent_traces": [],
     }
 
 
@@ -469,6 +481,133 @@ def stream_message(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@app.post("/api/chats/{session_id}/generate")
+def generate_repository(
+    session_id: str, request: GenerateRepositoryRequest | None = None
+) -> dict[str, Any]:
+    """Materializa, publica opcionalmente y registra la propuesta de una sesión.
+
+    Args:
+        session_id: Sesión cuya última propuesta aprobada se materializará.
+        request: Opciones finales de nombre, publicación y privacidad.
+
+    Returns:
+        Resultado de generación con ruta, archivos, catálogo y estado.
+
+    Raises:
+        HTTPException: Si la sesión, propuesta, scaffolding o GitHub fallan.
+    """
+
+    options = request or GenerateRepositoryRequest()
+    try:
+        session = get_chat_session(session_id)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    serialized = session["last_proposal_json"]
+    if not serialized:
+        raise HTTPException(
+            status_code=422,
+            detail="La sesión no tiene una propuesta aprobada para generar.",
+        )
+    try:
+        proposal = json.loads(str(serialized))
+        if not isinstance(proposal, dict):
+            raise ValueError("La propuesta persistida no es un objeto JSON válido.")
+        proposal_exclusions = proposal.get("excluded_optionals", [])
+        exclusions = (
+            options.excluded_optionals
+            if request is not None
+            else (
+                list(proposal_exclusions)
+                if isinstance(proposal_exclusions, list)
+                else []
+            )
+        )
+        settings = get_settings()
+        scaffold = generate_scaffold(
+            proposal=proposal,
+            excluded_optionals=exclusions,
+            github_username=settings.github_username,
+            repo_name=options.repo_name,
+        )
+    except (json.JSONDecodeError, ValueError, ScaffoldError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except Exception as error:
+        raise HTTPException(
+            status_code=500,
+            detail=f"No fue posible generar el scaffolding: {error}",
+        ) from error
+
+    technologies = [
+        str(technology)
+        for technology in proposal.get("tecnologias", [])
+        if isinstance(technology, str)
+    ]
+    topology = str(proposal.get("topologia") or "")
+    github_url: str | None = None
+    status = "local_only"
+    if options.publish_to_github:
+        try:
+            catalog_metadata = proposal.get("metadatos_service_catalog")
+            description = (
+                str(catalog_metadata.get("description"))
+                if isinstance(catalog_metadata, dict)
+                and catalog_metadata.get("description")
+                else f"Scaffolding generado para {scaffold['repo_name']}"
+            )
+            publication = publish_repository(
+                local_path=scaffold["local_path"],
+                repo_name=scaffold["repo_name"],
+                description=description,
+                private=options.private_repo,
+            )
+            github_url = publication["github_url"]
+            status = "published"
+        except GitHubPublishError as error:
+            create_generated_repository(
+                session_id=session_id,
+                repo_name=scaffold["repo_name"],
+                topology=topology,
+                technologies=technologies,
+                excluded_optionals=exclusions,
+                local_path=scaffold["local_path"],
+                github_url=None,
+                status="github_error",
+            )
+            raise HTTPException(
+                status_code=502,
+                detail={
+                    "message": str(error),
+                    "error_code": error.code,
+                    "logs": error.logs,
+                    "repo_name": scaffold["repo_name"],
+                    "local_path": scaffold["local_path"],
+                    "github_url": None,
+                    "status": "github_error",
+                    "files_created": scaffold["files_created"],
+                    "catalog_info_yaml": scaffold["catalog_info_yaml"],
+                },
+            ) from error
+    create_generated_repository(
+        session_id=session_id,
+        repo_name=scaffold["repo_name"],
+        topology=topology,
+        technologies=technologies,
+        excluded_optionals=exclusions,
+        local_path=scaffold["local_path"],
+        github_url=github_url,
+        status=status,
+    )
+    return {
+        "repo_name": scaffold["repo_name"],
+        "local_path": scaffold["local_path"],
+        "github_url": github_url,
+        "status": status,
+        "files_created": scaffold["files_created"],
+        "catalog_info_yaml": scaffold["catalog_info_yaml"],
+    }
 
 
 @app.patch("/api/chats/{session_id}/proposal/optionals")

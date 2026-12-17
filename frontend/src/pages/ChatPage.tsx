@@ -3,20 +3,20 @@
  */
 
 import {
-  Accordion,
   Alert,
-  Badge,
   Button,
   Card,
   Checkbox,
   CheckboxGroup,
   Chip,
   Disclosure,
+  Input,
   Label,
   Modal,
   ScrollShadow,
   Separator,
   Spinner,
+  Switch,
   Tabs,
   TextArea,
   Tooltip,
@@ -25,40 +25,38 @@ import {
   Bot,
   Box,
   Check,
-  ChevronDown,
-  Clock3,
-  Database,
   FileJson,
   FolderTree,
   GitBranch,
+  Github,
   MessageSquarePlus,
   Send,
   Sparkles,
-  Wrench,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 
 import {
+  ApiError,
   createChat,
+  generateRepository,
   getChatDetail,
   getChats,
   streamChatMessage,
   updateProposalOptionals,
 } from "../services/api";
+import { VerbosePanel } from "../components/VerbosePanel";
 import type {
-  AgentStep,
-  AgentStreamEvent,
-  AgentTrace,
   ArchitectureProposal,
   ChatDetailResponse,
   ChatMessage,
   ChatSession,
+  GenerateRepositoryFailure,
+  GenerateRepositoryResponse,
   OptionalCapability,
-  ProposalEvaluation,
-  RetrievalChunk,
-  RetrievalResult,
   StreamEvent,
+  VerboseAgentPayload,
+  VerboseRunsBySession,
 } from "../types/api";
 
 const OPTIONALS: readonly { value: OptionalCapability; label: string }[] = [
@@ -68,23 +66,6 @@ const OPTIONALS: readonly { value: OptionalCapability; label: string }[] = [
   { value: "testing", label: "Testing" },
   { value: "openapi", label: "OpenAPI" },
 ] as const;
-
-const AGENTS: readonly { step: AgentStep; label: string }[] = [
-  { step: "analizador", label: "Analizador" },
-  { step: "recuperador", label: "Recuperador" },
-  { step: "generador", label: "Generador" },
-  { step: "evaluador", label: "Evaluador" },
-] as const;
-
-interface LiveExecution {
-  key: string;
-  step: AgentStep;
-  iteration: number;
-  status: AgentStreamEvent["status"];
-  payload: Record<string, unknown>;
-  startedAt: number;
-  durationMs?: number;
-}
 
 type StructuredProposal = ArchitectureProposal &
   Required<
@@ -105,6 +86,8 @@ function isStructuredProposal(
 ): value is StructuredProposal {
   return Boolean(
     value &&
+      value.source_type !== "clarification" &&
+      value.requiere_aclaracion !== true &&
       value.topologia !== "" &&
       typeof value.justificacion_topologia === "string" &&
       typeof value.nombre_repositorio === "string" &&
@@ -112,6 +95,35 @@ function isStructuredProposal(
       Array.isArray(value.opcionales_incluidas) &&
       Array.isArray(value.arbol_archivos) &&
       isRecord(value.metadatos_service_catalog),
+  );
+}
+
+function normalizeRepoName(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/-+/g, "-")
+    .slice(0, 63)
+    .replace(/^-+|-+$/g, "");
+}
+
+function isGenerationFailure(
+  value: unknown,
+): value is GenerateRepositoryFailure {
+  if (!isRecord(value)) {
+    return false;
+  }
+  return (
+    typeof value.message === "string" &&
+    (value.error_code === undefined || typeof value.error_code === "string") &&
+    (value.logs === undefined ||
+      (Array.isArray(value.logs) &&
+        value.logs.every((item) => typeof item === "string"))) &&
+    typeof value.repo_name === "string" &&
+    typeof value.local_path === "string" &&
+    typeof value.status === "string" &&
+    Array.isArray(value.files_created) &&
+    typeof value.catalog_info_yaml === "string"
   );
 }
 
@@ -140,90 +152,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function asRetrievalResult(value: unknown): RetrievalResult | null {
-  if (!isRecord(value)) {
-    return null;
-  }
-  const candidate =
-    isRecord(value.retrieval) && "source_type" in value.retrieval
-      ? value.retrieval
-      : value;
-  if (
-    typeof candidate.source_type !== "string" ||
-    !Array.isArray(candidate.embedding_sample) ||
-    !Array.isArray(candidate.chunks)
-  ) {
-    return null;
-  }
-  return candidate as unknown as RetrievalResult;
-}
-
-function evaluationsFromExecutions(
-  executions: LiveExecution[],
-  traces: AgentTrace[],
-): Array<{ iteration: number; evaluation: ProposalEvaluation }> {
-  const values = executions
-    .filter((entry) => entry.step === "evaluador" && entry.status === "completed")
-    .map((entry) => ({ iteration: entry.iteration, payload: entry.payload }));
-  for (const trace of traces) {
-    if (trace.agent_name === "evaluador") {
-      values.push({ iteration: trace.iteration, payload: trace.payload });
-    }
-  }
-  return values
-    .filter(
-      (value): value is { iteration: number; payload: Record<string, unknown> } =>
-        typeof value.payload.aprobado === "boolean" &&
-        typeof value.payload.puntaje === "number" &&
-        Array.isArray(value.payload.observaciones) &&
-        Array.isArray(value.payload.correcciones),
-    )
-    .filter(
-      (value, index, collection) =>
-        collection.findIndex(
-          (candidate) =>
-            candidate.iteration === value.iteration &&
-            candidate.payload.puntaje === value.payload.puntaje,
-        ) === index,
-    )
-    .map((value) => ({
-      iteration: value.iteration,
-      evaluation: value.payload as unknown as ProposalEvaluation,
-    }))
-    .sort((left, right) => left.iteration - right.iteration);
-}
-
-function tracesToExecutions(traces: AgentTrace[]): LiveExecution[] {
-  return traces.map((trace) => ({
-    key: `trace-${trace.id}`,
-    step: trace.agent_name,
-    iteration: trace.iteration,
-    status: "completed",
-    payload: trace.payload,
-    startedAt: 0,
-    durationMs: trace.duration_ms,
-  }));
-}
-
-function retrievalFromState(
-  executions: LiveExecution[],
-  traces: AgentTrace[],
-): RetrievalResult | null {
-  for (let index = executions.length - 1; index >= 0; index -= 1) {
-    const retrieval = asRetrievalResult(executions[index].payload);
-    if (retrieval) {
-      return retrieval;
-    }
-  }
-  for (let index = traces.length - 1; index >= 0; index -= 1) {
-    const retrieval = asRetrievalResult(traces[index].payload);
-    if (retrieval) {
-      return retrieval;
-    }
-  }
-  return null;
-}
-
 /**
  * Renders the full multi-agent chat workflow and architecture proposal.
  */
@@ -232,24 +160,31 @@ export function ChatPage(): React.ReactNode {
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [detail, setDetail] = useState<ChatDetailResponse | null>(null);
   const [message, setMessage] = useState("");
-  const [executions, setExecutions] = useState<LiveExecution[]>([]);
   const [isBusy, setIsBusy] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [optionalsSaving, setOptionalsSaving] = useState(false);
+  const [repoName, setRepoName] = useState("");
+  const [publishToGitHub, setPublishToGitHub] = useState(true);
+  const [privateRepo, setPrivateRepo] = useState(true);
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [generationResult, setGenerationResult] =
+    useState<GenerateRepositoryResponse | GenerateRepositoryFailure | null>(null);
+  const [verboseRunsBySession, setVerboseRunsBySession] =
+    useState<VerboseRunsBySession>({});
   const abortControllerRef = useRef<AbortController | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const pendingAssistantTextRef = useRef("");
+  const activeVerboseRunRef = useRef<{ sessionId: string; runId: string } | null>(
+    null,
+  );
 
   const proposal = detail?.last_proposal_json ?? null;
   const structuredProposal = isStructuredProposal(proposal) ? proposal : null;
-  const retrieval = useMemo(
-    () => retrievalFromState(executions, detail?.agent_traces ?? []),
-    [executions, detail?.agent_traces],
-  );
-  const evaluations = useMemo(
-    () => evaluationsFromExecutions(executions, detail?.agent_traces ?? []),
-    [executions, detail?.agent_traces],
-  );
+  useEffect(() => {
+    setRepoName(normalizeRepoName(structuredProposal?.nombre_repositorio ?? ""));
+    setGenerationResult(null);
+  }, [structuredProposal?.nombre_repositorio, activeSessionId]);
 
   const loadSession = useCallback(async (sessionId: string) => {
     setIsLoading(true);
@@ -258,7 +193,6 @@ export function ChatPage(): React.ReactNode {
       const response = await getChatDetail(sessionId);
       setActiveSessionId(sessionId);
       setDetail(response);
-      setExecutions(tracesToExecutions(response.agent_traces));
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "No fue posible cargar el chat.");
     } finally {
@@ -300,7 +234,7 @@ export function ChatPage(): React.ReactNode {
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-  }, [detail?.messages.length, executions.length]);
+  }, [detail?.messages.length]);
 
   const handleNewChat = async () => {
     setIsBusy(true);
@@ -316,7 +250,6 @@ export function ChatPage(): React.ReactNode {
         last_proposal_json: null,
         agent_traces: [],
       });
-      setExecutions([]);
     } catch (requestError) {
       setError(
         requestError instanceof Error ? requestError.message : "No fue posible crear el chat.",
@@ -330,19 +263,37 @@ export function ChatPage(): React.ReactNode {
     if (event.event === "error") {
       setError(event.message);
       setIsBusy(false);
+      const activeRun = activeVerboseRunRef.current;
+      if (activeRun) {
+        setVerboseRunsBySession((current) => ({
+          ...current,
+          [activeRun.sessionId]: (current[activeRun.sessionId] ?? []).map((run) =>
+            run.runId === activeRun.runId
+              ? { ...run, status: "error", errorMessage: event.message }
+              : run,
+          ),
+        }));
+      }
       return;
     }
     if (event.event === "done") {
+      const assistantText =
+        event.proposal?.respuesta_usuario ?? event.message ?? "";
+      pendingAssistantTextRef.current = assistantText;
+      if (!assistantText) {
+        return;
+      }
       setDetail((current) =>
         current
           ? {
               ...current,
               memory_summary: event.memory_summary,
-              last_proposal_json: event.proposal,
+              last_proposal_json:
+                event.source_type === "clarification" ? null : event.proposal,
               messages: current.messages.some(
                 (item) =>
                   item.role === "assistant" &&
-                  displayMessage(item) === event.proposal.respuesta_usuario,
+                  displayMessage(item) === assistantText,
               )
                 ? current.messages
                 : [
@@ -351,63 +302,81 @@ export function ChatPage(): React.ReactNode {
                       id: Date.now(),
                       session_id: current.session.id,
                       role: "assistant",
-                      content: JSON.stringify(event.proposal),
+                      content: assistantText,
                       created_at: new Date().toISOString(),
                     },
                   ],
             }
           : current,
       );
-      setIsBusy(false);
+      const activeRun = activeVerboseRunRef.current;
+      if (activeRun) {
+        setVerboseRunsBySession((current) => ({
+          ...current,
+          [activeRun.sessionId]: (current[activeRun.sessionId] ?? []).map((run) =>
+            run.runId === activeRun.runId ? { ...run, status: "completed" } : run,
+          ),
+        }));
+      }
       void getChats().then(setSessions).catch(() => undefined);
       return;
     }
-    const key = `${event.step}-${event.iteration}`;
-    setExecutions((current) => {
-      const existing = current.find((entry) => entry.key === key);
-      if (event.status === "started") {
-        if (existing) {
-          return current;
+    const activeRun = activeVerboseRunRef.current;
+    if (!activeRun) {
+      return;
+    }
+    const payload = event.payload as VerboseAgentPayload;
+    const agentIteration = event.iteration || payload.iteration || 0;
+    const agentKey = `${event.step}-${agentIteration}`;
+    setVerboseRunsBySession((current) => ({
+      ...current,
+      [activeRun.sessionId]: (current[activeRun.sessionId] ?? []).map((run) => {
+        if (run.runId !== activeRun.runId) {
+          return run;
         }
-        return [
-          ...current,
-          {
-            key,
-            step: event.step,
-            iteration: event.iteration,
-            status: event.status,
-            payload: event.payload,
-            startedAt: Date.now(),
-          },
-        ];
-      }
-      if (!existing) {
-        return [
-          ...current,
-          {
-            key,
-            step: event.step,
-            iteration: event.iteration,
-            status: event.status,
-            payload: event.payload,
-            startedAt: Date.now(),
-          },
-        ];
-      }
-      return current.map((entry) =>
-        entry.key === key
-          ? {
-              ...entry,
-              status: event.status,
-              payload: event.payload,
-              durationMs:
-                event.status === "completed"
-                  ? Math.max(1, Date.now() - entry.startedAt)
-                  : entry.durationMs,
-            }
-          : entry,
-      );
-    });
+        const existing = run.agents.find((agent) => agent.key === agentKey);
+        const completed =
+          event.status === "completed" || event.status === "retrieval_completed";
+        const updatedAgent = {
+          key: agentKey,
+          step: event.step,
+          iteration: agentIteration,
+          status: completed ? "completed" as const : "running" as const,
+          proceso: payload.proceso,
+          analisis: payload.analisis,
+          respuesta_modelo: payload.respuesta_modelo ?? {},
+          duration_ms: payload.duration_ms,
+        };
+        const agents = existing
+          ? run.agents.map((agent) =>
+              agent.key === agentKey ? { ...agent, ...updatedAgent } : agent,
+            )
+          : [...run.agents, updatedAgent];
+        const ragResult =
+          event.step === "recuperador" && completed
+            ? {
+                consulta_rag_en: String(
+                  typeof payload.proceso === "object"
+                    ? payload.proceso.consulta_rag_en ?? ""
+                    : "",
+                ),
+                origen:
+                  payload.origen === "rag" ? ("rag" as const) : ("llm_fallback" as const),
+                embedding_info: payload.embedding_info ?? {
+                  dimension: 384,
+                  muestra: [],
+                },
+                chunks_recuperados: payload.chunks_recuperados ?? [],
+                resumen_evidencia: String(
+                  typeof payload.analisis === "object"
+                    ? payload.analisis.resumen_evidencia ?? ""
+                    : "",
+                ),
+              }
+            : run.ragResult;
+        return { ...run, agents, ragResult };
+      }),
+    }));
   };
 
   const handleSend = async () => {
@@ -439,6 +408,26 @@ export function ChatPage(): React.ReactNode {
       }
     }
     const now = new Date().toISOString();
+    const runId =
+      typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const runNumber = (verboseRunsBySession[sessionId]?.length ?? 0) + 1;
+    activeVerboseRunRef.current = { sessionId, runId };
+    setVerboseRunsBySession((current) => ({
+      ...current,
+      [sessionId]: [
+        {
+          runId,
+          runNumber,
+          timestamp: now,
+          userMessage: cleanMessage,
+          status: "running",
+          agents: [],
+        },
+        ...(current[sessionId] ?? []),
+      ],
+    }));
     setDetail((current) =>
       current
         ? {
@@ -457,7 +446,6 @@ export function ChatPage(): React.ReactNode {
         : current,
     );
     setMessage("");
-    setExecutions([]);
     setIsBusy(true);
     setError(null);
     const controller = new AbortController();
@@ -472,7 +460,49 @@ export function ChatPage(): React.ReactNode {
         handleStreamEvent,
         controller.signal,
       );
+      const refreshed = await getChatDetail(sessionId);
+      if (refreshed.session.id === sessionId) {
+        const pendingAssistantText = pendingAssistantTextRef.current.trim();
+        const hasPendingAssistant = refreshed.messages.some(
+          (item) =>
+            item.role === "assistant" &&
+            displayMessage(item) === pendingAssistantText,
+        );
+        setDetail(
+          pendingAssistantText && !hasPendingAssistant
+            ? {
+                ...refreshed,
+                messages: [
+                  ...refreshed.messages,
+                  {
+                    id: Date.now(),
+                    session_id: sessionId,
+                    role: "assistant",
+                    content: pendingAssistantText,
+                    created_at: new Date().toISOString(),
+                  },
+                ],
+              }
+            : refreshed,
+        );
+      }
+      pendingAssistantTextRef.current = "";
     } catch (requestError) {
+      const activeRun = activeVerboseRunRef.current;
+      if (activeRun && !controller.signal.aborted) {
+        const failureMessage =
+          requestError instanceof Error
+            ? requestError.message
+            : "No fue posible completar la ejecución.";
+        setVerboseRunsBySession((current) => ({
+          ...current,
+          [activeRun.sessionId]: (current[activeRun.sessionId] ?? []).map((run) =>
+            run.runId === activeRun.runId
+              ? { ...run, status: "error", errorMessage: failureMessage }
+              : run,
+          ),
+        }));
+      }
       if (!controller.signal.aborted) {
         setError(
           requestError instanceof Error
@@ -480,7 +510,10 @@ export function ChatPage(): React.ReactNode {
             : "No fue posible completar la solicitud.",
         );
       }
-      setIsBusy(false);
+    } finally {
+      if (!controller.signal.aborted) {
+        setIsBusy(false);
+      }
     }
   };
 
@@ -534,6 +567,42 @@ export function ChatPage(): React.ReactNode {
       );
     } finally {
       setOptionalsSaving(false);
+    }
+  };
+
+  const handleGenerate = async () => {
+    if (!activeSessionId || !structuredProposal || !repoName.trim() || isGenerating) {
+      return;
+    }
+    setIsGenerating(true);
+    setGenerationResult(null);
+    setError(null);
+    try {
+      const result = await generateRepository(activeSessionId, {
+        repo_name: normalizeRepoName(repoName),
+        excluded_optionals: structuredProposal.excluded_optionals ?? [],
+        publish_to_github: publishToGitHub,
+        private_repo: privateRepo,
+      });
+      setRepoName(result.repo_name);
+      setGenerationResult(result);
+    } catch (requestError) {
+      if (
+        requestError instanceof ApiError &&
+        isGenerationFailure(requestError.detail)
+      ) {
+        setGenerationResult(requestError.detail);
+        setRepoName(requestError.detail.repo_name);
+        setError(requestError.detail.message);
+      } else {
+        setError(
+          requestError instanceof Error
+            ? requestError.message
+            : "No fue posible generar el repositorio.",
+        );
+      }
+    } finally {
+      setIsGenerating(false);
     }
   };
 
@@ -702,7 +771,7 @@ export function ChatPage(): React.ReactNode {
                     <div className="rounded-md border border-line bg-canvas p-4">
                       <p className="flex items-center gap-2 text-sm font-semibold">
                         <FileJson aria-hidden="true" className="size-4 text-brand" />
-                        Service Catalog
+                        Backstage Software Catalog
                       </p>
                       <pre className="mt-3 overflow-x-auto whitespace-pre-wrap font-mono text-xs leading-5 text-content-secondary">
                         {JSON.stringify(structuredProposal.metadatos_service_catalog, null, 2)}
@@ -752,50 +821,215 @@ export function ChatPage(): React.ReactNode {
                               <Modal.Heading>Confirmar configuración final</Modal.Heading>
                             </Modal.Header>
                             <Modal.Body className="space-y-4">
-                              <p className="text-sm text-content-secondary">
-                                Revisa la configuración antes de habilitar el generador.
-                              </p>
-                              <dl className="grid gap-3 rounded-md bg-panel p-4 text-sm sm:grid-cols-2">
-                                <div>
-                                  <dt className="text-content-secondary">Repositorio</dt>
-                                  <dd className="mt-1 font-mono font-medium">
-                                    {structuredProposal.nombre_repositorio}
-                                  </dd>
+                              {generationResult ? (
+                                <div className="space-y-4">
+                                  <Alert
+                                    status={
+                                      generationResult.status === "published" ||
+                                      generationResult.status === "local_only"
+                                        ? "success"
+                                        : "warning"
+                                    }
+                                  >
+                                    <Alert.Indicator />
+                                    <Alert.Content>
+                                      <Alert.Title>
+                                        {generationResult.status === "published"
+                                          ? "Repositorio publicado"
+                                          : generationResult.status === "local_only"
+                                            ? "Scaffolding generado localmente"
+                                            : "Scaffolding local creado; GitHub requiere atención"}
+                                      </Alert.Title>
+                                      <Alert.Description>
+                                        {generationResult.repo_name}
+                                      </Alert.Description>
+                                      {"message" in generationResult && (
+                                        <p className="mt-2 text-sm text-content-secondary">
+                                          {generationResult.message}
+                                        </p>
+                                      )}
+                                    </Alert.Content>
+                                  </Alert>
+                                  {"message" in generationResult && (
+                                    <Alert status="danger">
+                                      <Alert.Indicator />
+                                      <Alert.Content>
+                                        <Alert.Title>
+                                          {generationResult.error_code ??
+                                            "github_publish_error"}
+                                        </Alert.Title>
+                                        <Alert.Description>
+                                          {generationResult.message}
+                                        </Alert.Description>
+                                      </Alert.Content>
+                                    </Alert>
+                                  )}
+                                  {"logs" in generationResult &&
+                                    generationResult.logs &&
+                                    generationResult.logs.length > 0 && (
+                                      <Disclosure>
+                                        <Disclosure.Heading>
+                                          <Disclosure.Trigger className="flex w-full items-center justify-between rounded-md bg-canvas px-4 py-3 text-left text-sm font-medium">
+                                            Seguimiento técnico de publicación
+                                            <Disclosure.Indicator />
+                                          </Disclosure.Trigger>
+                                        </Disclosure.Heading>
+                                        <Disclosure.Content>
+                                          <Disclosure.Body className="mt-2">
+                                            <pre className="max-h-64 overflow-auto whitespace-pre-wrap rounded-md border border-line bg-canvas p-4 font-mono text-xs leading-5 text-content-secondary">
+                                              {generationResult.logs.join("\n")}
+                                            </pre>
+                                          </Disclosure.Body>
+                                        </Disclosure.Content>
+                                      </Disclosure>
+                                    )}
+                                  <dl className="space-y-3 rounded-md bg-panel p-4 text-sm">
+                                    <div>
+                                      <dt className="text-content-secondary">Ruta local</dt>
+                                      <dd className="mt-1 break-all font-mono text-xs">
+                                        {generationResult.local_path}
+                                      </dd>
+                                    </div>
+                                    <div>
+                                      <dt className="text-content-secondary">GitHub</dt>
+                                      <dd className="mt-1">
+                                        {generationResult.github_url ? (
+                                          <a
+                                            className="inline-flex items-center gap-1 text-brand hover:underline"
+                                            href={generationResult.github_url}
+                                            rel="noreferrer"
+                                            target="_blank"
+                                          >
+                                            <Github aria-hidden="true" className="size-4" />
+                                            Abrir repositorio
+                                          </a>
+                                        ) : (
+                                          "No publicado"
+                                        )}
+                                      </dd>
+                                    </div>
+                                  </dl>
+                                  <div className="rounded-md border border-line bg-canvas p-4">
+                                    <p className="text-sm font-semibold">
+                                      {generationResult.files_created.length} archivos generados
+                                    </p>
+                                    <ScrollShadow
+                                      className="mt-2 max-h-40 pr-2"
+                                      orientation="vertical"
+                                    >
+                                      <ul className="space-y-1 font-mono text-xs text-content-secondary">
+                                        {generationResult.files_created.map((path) => (
+                                          <li key={path}>{path}</li>
+                                        ))}
+                                      </ul>
+                                    </ScrollShadow>
+                                  </div>
+                                  <Disclosure>
+                                    <Disclosure.Heading>
+                                      <Disclosure.Trigger className="flex w-full items-center justify-between rounded-md bg-canvas px-4 py-3 text-left text-sm font-medium">
+                                        catalog-info.yaml · Backstage Software Catalog
+                                        <Disclosure.Indicator />
+                                      </Disclosure.Trigger>
+                                    </Disclosure.Heading>
+                                    <Disclosure.Content>
+                                      <Disclosure.Body>
+                                        <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap rounded-md bg-canvas p-4 font-mono text-xs leading-5 text-content-secondary">
+                                          {generationResult.catalog_info_yaml}
+                                        </pre>
+                                      </Disclosure.Body>
+                                    </Disclosure.Content>
+                                  </Disclosure>
                                 </div>
-                                <div>
-                                  <dt className="text-content-secondary">Topología</dt>
-                                  <dd className="mt-1 font-mono font-medium">
-                                    {structuredProposal.topologia}
-                                  </dd>
+                              ) : (
+                                <div className="space-y-4">
+                                  <p className="text-sm text-content-secondary">
+                                    Revisa el nombre y los destinos de publicación.
+                                  </p>
+                                  <div className="space-y-2">
+                                    <Label htmlFor="repo-name">Nombre del repositorio</Label>
+                                    <Input
+                                      aria-describedby="repo-name-help"
+                                      className="font-mono"
+                                      id="repo-name"
+                                      maxLength={63}
+                                      onChange={(event) =>
+                                        setRepoName(normalizeRepoName(event.target.value))
+                                      }
+                                      value={repoName}
+                                      variant="secondary"
+                                    />
+                                    <p
+                                      className="text-xs text-content-secondary"
+                                      id="repo-name-help"
+                                    >
+                                      Kebab-case, máximo 63 caracteres.
+                                    </p>
+                                  </div>
+                                  <dl className="grid gap-3 rounded-md bg-panel p-4 text-sm sm:grid-cols-2">
+                                    <div>
+                                      <dt className="text-content-secondary">Topología</dt>
+                                      <dd className="mt-1 font-mono font-medium">
+                                        {structuredProposal.topologia}
+                                      </dd>
+                                    </div>
+                                    <div>
+                                      <dt className="text-content-secondary">Opcionales</dt>
+                                      <dd className="mt-1">
+                                        {structuredProposal.opcionales_incluidas.join(", ") ||
+                                          "Ninguno"}
+                                      </dd>
+                                    </div>
+                                    <div className="sm:col-span-2">
+                                      <dt className="text-content-secondary">Tecnologías</dt>
+                                      <dd className="mt-1">
+                                        {structuredProposal.tecnologias.join(", ")}
+                                      </dd>
+                                    </div>
+                                  </dl>
+                                  <div className="space-y-3 rounded-md border border-line p-4">
+                                    <Switch
+                                      isSelected={publishToGitHub}
+                                      onChange={setPublishToGitHub}
+                                    >
+                                      <Switch.Content>
+                                        <Switch.Control>
+                                          <Switch.Thumb />
+                                        </Switch.Control>
+                                        Publicar en GitHub
+                                      </Switch.Content>
+                                    </Switch>
+                                    <Switch
+                                      isDisabled={!publishToGitHub}
+                                      isSelected={privateRepo}
+                                      onChange={setPrivateRepo}
+                                    >
+                                      <Switch.Content>
+                                        <Switch.Control>
+                                          <Switch.Thumb />
+                                        </Switch.Control>
+                                        Repositorio privado
+                                      </Switch.Content>
+                                    </Switch>
+                                  </div>
                                 </div>
-                                <div className="sm:col-span-2">
-                                  <dt className="text-content-secondary">Tecnologías</dt>
-                                  <dd className="mt-1">{structuredProposal.tecnologias.join(", ")}</dd>
-                                </div>
-                                <div className="sm:col-span-2">
-                                  <dt className="text-content-secondary">Opcionales incluidos</dt>
-                                  <dd className="mt-1">
-                                    {structuredProposal.opcionales_incluidas.join(", ") || "Ninguno"}
-                                  </dd>
-                                </div>
-                              </dl>
-                              <Alert status="warning">
-                                <Alert.Indicator />
-                                <Alert.Content>
-                                  <Alert.Title>Próximo hito</Alert.Title>
-                                  <Alert.Description>
-                                    El generador local y la integración con GitHub se habilitarán en el
-                                    Paso 7. Esta confirmación deja el contrato preparado.
-                                  </Alert.Description>
-                                </Alert.Content>
-                              </Alert>
+                              )}
                             </Modal.Body>
                             <Modal.Footer>
                               <Button slot="close" variant="tertiary">
-                                Volver
+                                Cerrar
                               </Button>
-                              <Button isDisabled>
-                                Crear repositorio en Paso 7
+                              <Button
+                                isDisabled={
+                                  Boolean(generationResult) ||
+                                  !repoName ||
+                                  isGenerating
+                                }
+                                isPending={isGenerating}
+                                onPress={() => void handleGenerate()}
+                              >
+                                {isGenerating
+                                  ? "Generando repositorio"
+                                  : "Confirmar y crear repositorio"}
                               </Button>
                             </Modal.Footer>
                           </Modal.Dialog>
@@ -853,168 +1087,18 @@ export function ChatPage(): React.ReactNode {
               </Tabs.List>
             </Tabs.ListContainer>
             <Tabs.Panel className="p-4" id="execution">
-              <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <p className="font-mono text-xs text-content-secondary">VERBOSE · 4 AGENTES</p>
-                  {isBusy && <Badge color="accent">En ejecución</Badge>}
-                </div>
-
-                {AGENTS.map((agent) => {
-                  const entries = executions.filter((entry) => entry.step === agent.step);
-                  const latest = entries.at(-1);
-                  const active =
-                    latest !== undefined && latest.status !== "completed";
-                  return (
-                    <Card
-                      key={agent.step}
-                      className={`border ${
-                        active ? "border-brand bg-brand-soft" : "border-line bg-canvas"
-                      }`}
-                      variant="transparent"
-                    >
-                      <Card.Header className="py-3">
-                        <div className="flex w-full items-center justify-between gap-2">
-                          <Card.Title className="flex items-center gap-2 text-sm">
-                            <span
-                              className={`size-2 rounded-full ${
-                                active
-                                  ? "animate-agent-pulse bg-brand"
-                                  : latest?.status === "completed"
-                                    ? "bg-status-success"
-                                    : "bg-content-secondary/40"
-                              }`}
-                            />
-                            {agent.label}
-                          </Card.Title>
-                          <span className="flex items-center gap-1 font-mono text-xs text-content-secondary">
-                            <Clock3 aria-hidden="true" className="size-3.5" />
-                            {latest?.durationMs ? `${latest.durationMs} ms` : active ? "procesando" : "—"}
-                          </span>
-                        </div>
-                      </Card.Header>
-                      {latest?.status === "completed" && (
-                        <Card.Content className="pt-0">
-                          <p className="font-mono text-xs text-content-secondary">
-                            Iteración {latest.iteration || 1} · completado
-                          </p>
-                        </Card.Content>
-                      )}
-                    </Card>
-                  );
-                })}
-
-                {retrieval && (
-                  <Card className="border border-line bg-canvas" variant="transparent">
-                    <Card.Header>
-                      <div className="flex w-full items-center justify-between">
-                        <Card.Title className="flex items-center gap-2 text-sm">
-                          <Database aria-hidden="true" className="size-4 text-brand" />
-                          Evidencia RAG
-                        </Card.Title>
-                        <Badge color={retrieval.source_type === "rag" ? "success" : "warning"} variant="soft">
-                          {retrieval.source_type === "rag" ? "RAG" : "Respaldo LLM"}
-                        </Badge>
-                      </div>
-                      <Card.Description>
-                        Mejor similitud: {retrieval.best_score.toFixed(3)} · umbral{" "}
-                        {retrieval.threshold.toFixed(3)}
-                      </Card.Description>
-                    </Card.Header>
-                    <Card.Content className="space-y-4">
-                      <div>
-                        <p className="font-mono text-xs text-content-secondary">
-                          Embedding · {retrieval.embedding_dimension} dimensiones
-                        </p>
-                        <code className="mt-2 block overflow-x-auto rounded-md bg-panel p-2 text-xs text-content-secondary">
-                          [{retrieval.embedding_sample.map((value) => value.toFixed(4)).join(", ")}]
-                        </code>
-                      </div>
-                      <Accordion>
-                        {(retrieval.chunks as RetrievalChunk[]).map((chunk) => (
-                          <Accordion.Item key={chunk.chunk_id} id={chunk.chunk_id}>
-                            <Accordion.Heading>
-                              <Accordion.Trigger>
-                                <span className="min-w-0 flex-1 truncate font-mono text-xs">
-                                  {chunk.filename} · p.{chunk.page}
-                                </span>
-                                <span className="ms-2 font-mono text-xs text-brand">
-                                  {chunk.score.toFixed(3)}
-                                </span>
-                                <Accordion.Indicator>
-                                  <ChevronDown className="size-4" />
-                                </Accordion.Indicator>
-                              </Accordion.Trigger>
-                            </Accordion.Heading>
-                            <Accordion.Panel>
-                              <Accordion.Body>
-                                <pre className="max-h-48 overflow-auto whitespace-pre-wrap font-mono text-xs leading-5 text-content-secondary">
-                                  {chunk.text_preview}
-                                </pre>
-                              </Accordion.Body>
-                            </Accordion.Panel>
-                          </Accordion.Item>
-                        ))}
-                      </Accordion>
-                    </Card.Content>
-                  </Card>
-                )}
-
-                {evaluations.length > 0 && (
-                  <Card className="border border-line bg-canvas" variant="transparent">
-                    <Card.Header>
-                      <Card.Title className="flex items-center gap-2 text-sm">
-                        <Wrench aria-hidden="true" className="size-4 text-brand" />
-                        Rondas del evaluador
-                      </Card.Title>
-                    </Card.Header>
-                    <Card.Content>
-                      <Accordion>
-                        {evaluations.map(({ iteration, evaluation }) => (
-                          <Accordion.Item key={iteration} id={`evaluation-${iteration}`}>
-                            <Accordion.Heading>
-                              <Accordion.Trigger>
-                                Iteración {iteration}
-                                <Badge
-                                  className="ms-auto"
-                                  color={evaluation.aprobado ? "success" : "warning"}
-                                  variant="soft"
-                                >
-                                  {evaluation.puntaje}/10
-                                </Badge>
-                                <Accordion.Indicator>
-                                  <ChevronDown className="size-4" />
-                                </Accordion.Indicator>
-                              </Accordion.Trigger>
-                            </Accordion.Heading>
-                            <Accordion.Panel>
-                              <Accordion.Body className="space-y-3 text-xs text-content-secondary">
-                                <div>
-                                  <p className="font-semibold text-content">Observaciones</p>
-                                  <ul className="mt-1 list-disc space-y-1 pl-4">
-                                    {evaluation.observaciones.map((item) => (
-                                      <li key={item}>{item}</li>
-                                    ))}
-                                  </ul>
-                                </div>
-                                {evaluation.correcciones.length > 0 && (
-                                  <div>
-                                    <p className="font-semibold text-content">Correcciones</p>
-                                    <ul className="mt-1 list-disc space-y-1 pl-4">
-                                      {evaluation.correcciones.map((item) => (
-                                        <li key={item}>{item}</li>
-                                      ))}
-                                    </ul>
-                                  </div>
-                                )}
-                              </Accordion.Body>
-                            </Accordion.Panel>
-                          </Accordion.Item>
-                        ))}
-                      </Accordion>
-                    </Card.Content>
-                  </Card>
-                )}
-              </div>
+              <VerbosePanel
+                onClear={() => {
+                  if (!activeSessionId) {
+                    return;
+                  }
+                  setVerboseRunsBySession((current) => ({
+                    ...current,
+                    [activeSessionId]: [],
+                  }));
+                }}
+                runs={activeSessionId ? verboseRunsBySession[activeSessionId] ?? [] : []}
+              />
             </Tabs.Panel>
             <Tabs.Panel className="p-4" id="memory">
               <Card className="min-h-56 border border-line bg-canvas" variant="transparent">
