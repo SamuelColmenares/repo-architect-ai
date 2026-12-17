@@ -1,0 +1,11 @@
+secrets/.env
+data/app.db
+data/deeplake_db/
+data/uploads/
+data/generated_repos/
+__pycache__/
+*.pyc
+.pytest_cache/
+frontend/node_modules/
+frontend/dist/
+.vscode/
