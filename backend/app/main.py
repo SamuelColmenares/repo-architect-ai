@@ -27,6 +27,7 @@ from backend.app.db import (
     list_agent_traces,
     list_chat_messages,
     list_chat_sessions,
+    list_generated_repositories,
 )
 from backend.app.rag.ingest import (
     DuplicateDocumentError,
@@ -205,6 +206,77 @@ def health() -> dict[str, Any]:
         "documents": stats["total_documents"],
         "ollama_available": _ollama_available(),
     }
+
+
+@app.get("/api/rules")
+def rules() -> dict[str, Any]:
+    """Devuelve las reglas vigentes y los cuatro metaprompts del sistema.
+
+    Args:
+        Ninguno.
+
+    Returns:
+        Reglas obligatorias, opcionales y metaprompts con nombre y contenido.
+
+    Raises:
+        HTTPException: Si algún archivo requerido no puede leerse.
+    """
+
+    prompts_dir = Path(__file__).resolve().parents[1] / "prompts"
+    filenames = (
+        "obligatorias.md",
+        "opcionales.md",
+        "01_analizador.md",
+        "02_recuperador.md",
+        "03_generador.md",
+        "04_evaluador.md",
+    )
+    try:
+        contents = {
+            filename: (prompts_dir / filename).read_text(encoding="utf-8")
+            for filename in filenames
+        }
+    except OSError as error:
+        raise HTTPException(
+            status_code=500, detail=f"No fue posible leer las reglas: {error}"
+        ) from error
+    return {
+        "obligatorias": {
+            "filename": "obligatorias.md",
+            "content": contents["obligatorias.md"],
+        },
+        "opcionales": {
+            "filename": "opcionales.md",
+            "content": contents["opcionales.md"],
+        },
+        "metaprompts": [
+            {"filename": filename, "content": contents[filename]}
+            for filename in filenames[2:]
+        ],
+    }
+
+
+@app.get("/api/repositories")
+def repositories() -> list[dict[str, Any]]:
+    """Lista los repositorios generados registrados en SQLite.
+
+    Args:
+        Ninguno.
+
+    Returns:
+        Repositorios serializados desde el más reciente.
+
+    Raises:
+        HTTPException: Si SQLite no puede consultar los repositorios.
+    """
+
+    try:
+        return [dict(repository) for repository in list_generated_repositories()]
+    except Exception as error:
+        raise HTTPException(
+            status_code=500,
+            detail=f"No fue posible listar los repositorios: {error}",
+        ) from error
 
 
 @app.post("/api/knowledge/upload")

@@ -15,7 +15,13 @@ Tareas:
 1. Identifica las tecnologías solicitadas de forma exacta.
 2. Compara cada tecnología con la lista cerrada. Si alguna tecnología no está aprobada, no continúes la propuesta; devuelve `tecnologia_aprobada: false` y `mensaje_rechazo: "tecnologias no aprobadas reglas de la compañia"`.
 3. Integra la memoria previa solo si no contradice la solicitud actual ni las reglas.
-4. Determina si falta información crítica para decidir la arquitectura. Usa `requiere_aclaracion: true` cuando falten tipo de producto, límites funcionales, escalabilidad, despliegue u otra restricción necesaria. Enumera preguntas concretas en `preguntas_faltantes`; si no faltan datos, devuelve una lista vacía.
+4. Determina si falta información crítica para decidir la arquitectura o para catalogar el repositorio en Backstage Software Catalog. Usa `requiere_aclaracion: true` cuando falte alguno de estos datos (si tampoco aparecen en la memoria previa):
+   - Propósito o descripción breve del proyecto.
+   - Tipo de componente (`service`, `website` o `library`) cuando no pueda inferirse con certeza.
+   - Propietario en Backstage (`owner`, por ejemplo el nombre del equipo responsable).
+   - Ciclo de vida en Backstage (`lifecycle`: `experimental`, `production` o `deprecated`).
+   - Sistema o dominio de Backstage (`system`) al que pertenece el repositorio.
+   Enumera preguntas concretas y agrupadas en `preguntas_faltantes`; si todos los datos ya están presentes en la solicitud o en la memoria, devuelve una lista vacía.
 5. Formula `consulta_rag_en` como una consulta breve, específica y en inglés técnico para buscar prácticas de arquitectura en libros en inglés.
 6. No diseñes archivos ni lógica de negocio.
 
@@ -31,4 +37,4 @@ Devuelve exclusivamente un objeto JSON válido, sin Markdown ni texto adicional.
   "necesidad_analizada": "",
   "consulta_rag_en": ""
 }
-```
+``` 

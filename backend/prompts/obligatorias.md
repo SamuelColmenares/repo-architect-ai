@@ -30,7 +30,15 @@ Todo repositorio debe incluir:
 - `README.md`.
 - `.gitignore`.
 - `.env.example`.
-- Manifiesto YAML de Service Catalog para Shopify.
+- `catalog-info.yaml` en la raíz, siguiendo el formato oficial de Backstage Software Catalog (`apiVersion: backstage.io/v1alpha1`).
+- `mkdocs.yml` y `docs/index.md` base para habilitar TechDocs en Backstage.
+
+## Reglas del Backstage Software Catalog
+
+- Toda entidad debe declarar `apiVersion: backstage.io/v1alpha1` y un `metadata.name` único en `kebab-case` de máximo 63 caracteres.
+- La entidad principal `kind: Component` debe incluir `metadata.description`, `metadata.tags`, anotaciones `github.com/project-slug` y `backstage.io/techdocs-ref: dir:.`, y en `spec` los campos obligatorios `type` (`service`, `website` o `library`), `lifecycle` (`experimental`, `production` o `deprecated`), `owner` (referencia de grupo como `group:default/<equipo>`) y `system`.
+- Si la topología elegida es `monorepo`, la raíz debe declarar una entidad `kind: System` (o `kind: Location` apuntando a los subcomponentes) y cada servicio o aplicación debe tener su propio `catalog-info.yaml`.
+- Si la capacidad opcional `openapi` permanece activa, el catálogo debe incluir una entidad `kind: API` referenciando la especificación OpenAPI y enlazada desde `spec.providesApis` del componente.
 
 ## Topología obligatoria
 

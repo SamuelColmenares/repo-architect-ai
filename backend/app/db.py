@@ -99,6 +99,21 @@ def init_db() -> None:
             FOREIGN KEY (message_id) REFERENCES chat_messages(id) ON DELETE SET NULL
         )
         """,
+        """
+        CREATE TABLE IF NOT EXISTS generated_repositories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT,
+            repo_name TEXT NOT NULL,
+            topology TEXT NOT NULL,
+            technologies_json TEXT NOT NULL DEFAULT '[]',
+            excluded_optionals_json TEXT NOT NULL DEFAULT '[]',
+            local_path TEXT NOT NULL,
+            github_url TEXT,
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (session_id) REFERENCES chat_sessions(id) ON DELETE SET NULL
+        )
+        """,
     )
     with _connect() as connection:
         for statement in statements:
@@ -587,6 +602,24 @@ def list_agent_traces(session_id: str | None = None) -> list[sqlite3.Row]:
     query += " ORDER BY id"
     with _connect() as connection:
         return list(connection.execute(query, parameters))
+
+
+def list_generated_repositories() -> list[sqlite3.Row]:
+    """Lista los repositorios generados desde el más reciente.
+
+    Returns:
+        Lista de filas de repositorios registrados.
+
+    Raises:
+        sqlite3.Error: Si la consulta falla.
+    """
+
+    with _connect() as connection:
+        return list(
+            connection.execute(
+                "SELECT * FROM generated_repositories ORDER BY id DESC"
+            )
+        )
 
 
 def update_agent_trace(trace_id: int, **fields: Any) -> sqlite3.Row:
