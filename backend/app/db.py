@@ -180,6 +180,54 @@ def list_documents() -> list[sqlite3.Row]:
         return list(connection.execute("SELECT * FROM documents ORDER BY id DESC"))
 
 
+def get_document_by_sha256(sha256: str) -> sqlite3.Row | None:
+    """Busca un documento por su huella SHA-256.
+
+    Args:
+        sha256: Huella hexadecimal del contenido del documento.
+
+    Returns:
+        La fila encontrada o ``None`` cuando el documento no existe.
+
+    Raises:
+        sqlite3.Error: Si la consulta falla.
+    """
+
+    with _connect() as connection:
+        return connection.execute(
+            "SELECT * FROM documents WHERE sha256 = ?", (sha256,)
+        ).fetchone()
+
+
+def get_knowledge_stats() -> dict[str, int]:
+    """Calcula estadísticas agregadas de la base de conocimiento.
+
+    Returns:
+        Un diccionario con documentos, fragmentos y páginas totales.
+
+    Raises:
+        sqlite3.Error: Si la consulta falla.
+    """
+
+    with _connect() as connection:
+        row = connection.execute(
+            """
+            SELECT
+                COUNT(*) AS total_documents,
+                COALESCE(SUM(chunks_count), 0) AS total_chunks,
+                COALESCE(SUM(COALESCE(pages, 0)), 0) AS total_pages
+            FROM documents
+            """
+        ).fetchone()
+    if row is None:
+        return {"total_documents": 0, "total_chunks": 0, "total_pages": 0}
+    return {
+        "total_documents": int(row["total_documents"]),
+        "total_chunks": int(row["total_chunks"]),
+        "total_pages": int(row["total_pages"]),
+    }
+
+
 def update_document(document_id: int, **fields: Any) -> sqlite3.Row:
     """Actualiza campos permitidos de un documento.
 
